@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  PROJECT_ZIP_URL: "https://muse.ai/files/1428224710375752/1033203656515057/eifk9qqb7nfyr2ucw8ogelvn/HVACVoiceInvoiceReports-v2-fixed.zip"
+  PROJECT_ZIP_URL: "https://muse.ai/files/1428224710375752/1175633228203597/n4016tv3sw4ibdbv8jftztab/HVACVoiceInvoiceReports-v4.zip"
 
 jobs:
   build:
