@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Original icon: white microphone, cyan snowflake (cooling), orange flame (heating). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Snowflake, top left -->
+    <path
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M30,18 L30,38 M21,23 L39,33 M39,23 L21,33" />
+    <!-- Flame, top right -->
+    <path
+        android:fillColor="#F97316"
+        android:pathData="M78,14 C84,22 88,27 88,33 C88,40 83,44 78,44 C73,44 68,40 68,33 C68,28 71,24 74,20 C74,24 76,26 78,27 C77,22 77,18 78,14 Z" />
+    <!-- Microphone body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46,34 a8,8 0 0 1 16,0 L62,58 a8,8 0 0 1 -16,0 Z" />
+    <!-- Microphone cradle -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M38,56 a16,16 0 0 0 32,0" />
+    <!-- Microphone stem and base -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M54,74 L54,86 M42,88 L66,88" />
+</vector>
