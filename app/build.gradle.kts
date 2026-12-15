@@ -13,8 +13,8 @@ android {
         applicationId = "com.hvacvoice.reports"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     // Permanent signing (same pattern as the font app): when the workflow

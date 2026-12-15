@@ -90,7 +90,8 @@ public final class HvacParser {
     // Most specific phrases first so "condenser coil cleaning" wins over
     // any shorter phrase that also appears in the same window.
     private static final CatalogEntry[] CATALOG = new CatalogEntry[]{
-            new CatalogEntry("Service call", "service call", "diagnostic fee", "diagnostic",
+            new CatalogEntry("Service call", "service call", "diagnostic fee", "diagnostics",
+                    "diagnostic",
                     "trip charge", "call out fee", "callout fee", "call-out fee"),
             new CatalogEntry("Capacitor replacement", "capacitor"),
             new CatalogEntry("Condenser coil replacement", "condenser coil replacement",
@@ -113,7 +114,8 @@ public final class HvacParser {
             new CatalogEntry("Igniter replacement", "igniter", "ignitor"),
             new CatalogEntry("Flame sensor cleaning", "flame sensor"),
             new CatalogEntry("Drain cleaning", "drain cleaning", "cleaned the drain",
-                    "clean the drain", "condensate drain cleaning", "cleared the drain"),
+                    "clean the drain", "condensate drain cleaning", "condensation drain",
+                    "cleared the drain"),
             new CatalogEntry("Tune-up / maintenance", "tune-up", "tune up", "maintenance visit",
                     "seasonal maintenance", "maintenance"),
             new CatalogEntry("Compressor replacement", "compressor"),
@@ -148,12 +150,69 @@ public final class HvacParser {
             "swapped", "put in", "cleared", "recharged"
     };
 
+    /**
+     * Fix the speech recognizer's classic HVAC mishearings before parsing,
+     * so a sound-alike guess still becomes the right bill item. Only
+     * phrases that are wrong in an HVAC note are rewritten; customer
+     * names and prices are never touched.
+     */
+    public static String correctTranscript(String text) {
+        if (text == null) {
+            return "";
+        }
+        String out = text;
+        String[][] fixes = new String[][]{
+                // Titles spoken in full: "misses Johnson" -> "Mrs. Johnson"
+                {"\\bmisses\\s+", "Mrs. "},
+                {"\\bmister\\s+", "Mr. "},
+                // Capacitor sound-alikes
+                {"\\bcap\\s*a\\s*sitter\\b", "capacitor"},
+                {"\\bcapaciter\\b", "capacitor"},
+                {"\\bcapassitor\\b", "capacitor"},
+                {"\\bcapicitor\\b", "capacitor"},
+                {"\\bcapacitors\\b", "capacitor"},
+                // Service call sound-alikes (JobVoice heard "coil is $89")
+                {"\\bservice\\s+coal\\b", "service call"},
+                {"\\bservice\\s+cawl\\b", "service call"},
+                // Coil sound-alikes, only where coil is clearly meant
+                {"\\bcondenser\\s+coal\\b", "condenser coil"},
+                {"\\bevaporator\\s+coal\\b", "evaporator coil"},
+                {"\\bcoal\\s+cleaning\\b", "coil cleaning"},
+                {"\\bcall\\s+cleaning\\b", "coil cleaning"},
+                {"\\bcondensor\\b", "condenser"},
+                {"\\bcondencer\\b", "condenser"},
+                // Refrigerant / freon sound-alikes
+                {"\\brefrigerator\\s+gas\\b", "refrigerant"},
+                {"\\brefrigerent\\b", "refrigerant"},
+                {"\\brefridgerant\\b", "refrigerant"},
+                {"\\bfree\\s*on\\b", "freon"},
+                {"\\bfreeon\\b", "freon"},
+                // Thermostat / igniter / flame sensor / contactor / compressor
+                {"\\bthermo\\s+stat\\b", "thermostat"},
+                {"\\bthermostate\\b", "thermostat"},
+                {"\\bflame\\s+censor\\b", "flame sensor"},
+                {"\\bcontacter\\b", "contactor"},
+                {"\\bcompresser\\b", "compressor"},
+                {"\\bfurness\\b", "furnace"},
+                // Duct cleaning is not duck cleaning
+                {"\\bduck\\s+cleaning\\b", "duct cleaning"},
+                {"\\bcleaned\\s+the\\s+ducks\\b", "cleaned the ducts"},
+                // Payment wording
+                {"\\bdo\\s+on\\s+completion\\b", "due on completion"},
+                {"\\bdue\\s+on\\s+complete\\b", "due on completion"},
+        };
+        for (String[] fix : fixes) {
+            out = out.replaceAll("(?i)" + fix[0], fix[1]);
+        }
+        return out;
+    }
+
     public static Result parse(String transcript, Map<String, Double> rates) {
         Result result = new Result();
         if (transcript == null) {
             transcript = "";
         }
-        result.transcript = transcript.trim();
+        result.transcript = correctTranscript(transcript).trim();
         if (rates == null) {
             rates = new HashMap<String, Double>();
         }
@@ -401,7 +460,7 @@ public final class HvacParser {
             out.add(new PriceMention(parseNumber(m1.group(1)), m1.start(), m1.end()));
         }
         Pattern digitsDollars = Pattern.compile(
-                "(?<!\\$)\\b(\\d+(?:\\.\\d{1,2})?)\\s*(?:dollars|bucks)\\b",
+                "(?<!\\$)\\b(\\d+(?:\\.\\d{1,2})?)\\s*(?:dollars?|bucks)\\b",
                 Pattern.CASE_INSENSITIVE);
         Matcher m2 = digitsDollars.matcher(text);
         while (m2.find()) {
@@ -465,7 +524,8 @@ public final class HvacParser {
             ends.add(matcher.end());
         }
         for (int i = 0; i < tokens.size(); i++) {
-            if (!tokens.get(i).equals("dollars") && !tokens.get(i).equals("bucks")) {
+            if (!tokens.get(i).equals("dollars") && !tokens.get(i).equals("dollar")
+                    && !tokens.get(i).equals("bucks")) {
                 continue;
             }
             // Walk backwards collecting number words (hyphenated split too).

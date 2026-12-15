@@ -3,6 +3,7 @@ package com.hvacvoice.reports
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -12,6 +13,8 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -58,6 +61,11 @@ class MainActivity : Activity() {
     private var sessionActive = false
     private var restartPending = false
     private var consecutiveErrors = 0
+    private var instantFailures = 0
+    private var sessionStartedAt = 0L
+    private var lowRmsSince = 0L
+    private var closeHintShown = false
+    private val mutedStreams = mutableSetOf<Int>()
     private var accumulatedText = ""
     private var partialText = ""
     private var recordStartedAt = 0L
@@ -90,10 +98,19 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (screen == SCREEN_RECORD && listeningWanted && !paused && !userStopped) {
+            muteRecognizerBeeps()
+        }
         // Refresh status after returning from a share/preview sheet.
         if (screen == SCREEN_DOCUMENTS) {
             currentJob?.let { showDocuments(it) }
         }
+    }
+
+    override fun onPause() {
+        // Never leave the phone muted if the user leaves the app.
+        restoreRecognizerBeeps()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -522,6 +539,7 @@ class MainActivity : Activity() {
         paused = false
         userStopped = false
         consecutiveErrors = 0
+        instantFailures = 0
         recordStartedAt = 0L
         recordElapsedBeforePause = 0L
         waveBars.clear()
@@ -592,8 +610,85 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun fullTranscript(): String =
-        (accumulatedText + " " + partialText).trim().replace(Regex("\\s+"), " ")
+    private fun fullTranscript(): String = mergeTexts(accumulatedText, partialText)
+
+    /**
+     * Join two transcript pieces without losing or doubling words.
+     * A restarted session often re-hears the last words of the previous
+     * one, so the longest word overlap between the end of [base] and
+     * the start of [addition] is kept only once.
+     */
+    private fun mergeTexts(base: String, addition: String): String {
+        val left = base.trim().replace(Regex("\\s+"), " ")
+        val right = addition.trim().replace(Regex("\\s+"), " ")
+        if (right.isEmpty()) return left
+        if (left.isEmpty()) return right
+        if (left.equals(right, ignoreCase = true)) return left
+        if (right.startsWith(left, ignoreCase = true)) return right
+        val leftWords = left.split(" ")
+        val rightWords = right.split(" ")
+        fun norm(word: String): String =
+            word.lowercase(Locale.US).trim('.', ',', '!', '?', ';', ':')
+        val maxOverlap = minOf(leftWords.size, rightWords.size)
+        for (k in maxOverlap downTo 1) {
+            val tail = leftWords.takeLast(k).map { norm(it) }
+            val head = rightWords.take(k).map { norm(it) }
+            if (tail == head) {
+                val rest = rightWords.drop(k)
+                return if (rest.isEmpty()) left
+                else left + " " + rest.joinToString(" ")
+            }
+        }
+        return left + " " + right
+    }
+
+    /** Keep the best partial words before a session ends/restarts. */
+    private fun commitPartial() {
+        if (partialText.isNotBlank()) {
+            accumulatedText = mergeTexts(accumulatedText, partialText)
+            partialText = ""
+            updateTranscriptView()
+        }
+    }
+
+    /**
+     * The Google recognizer beeps on every session start, and sessions
+     * restart every ~10 seconds, so the user heard the mic turn off/on.
+     * Mute the streams that beep plays on while recording; restore the
+     * exact previous state on Done/Cancel/Pause/onPause/onDestroy.
+     * Streams already muted by the user are left untouched.
+     */
+    private fun muteRecognizerBeeps() {
+        try {
+            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return
+            for (stream in intArrayOf(
+                AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_MUSIC
+            )) {
+                if (!audio.isStreamMute(stream)) {
+                    audio.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    mutedStreams.add(stream)
+                }
+            }
+        } catch (e: Exception) {
+            // Beep muting is best-effort; recording must still work.
+        }
+    }
+
+    private fun restoreRecognizerBeeps() {
+        if (mutedStreams.isEmpty()) return
+        try {
+            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audio != null) {
+                for (stream in mutedStreams) {
+                    audio.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+                }
+            }
+        } catch (e: Exception) {
+            // Nothing else we can do; do not crash on exit paths.
+        }
+        mutedStreams.clear()
+    }
 
     private fun updateTranscriptView() {
         val shown = fullTranscript()
@@ -605,7 +700,7 @@ class MainActivity : Activity() {
             paused = false
             userStopped = false
             pauseButton?.text = "⏸  Pause"
-            recordStatusView?.text = "Listening again…"
+            recordStatusView?.text = "Listening… speak now. Tap Done when finished."
             recordStartedAt = System.currentTimeMillis()
             startListening()
         } else {
@@ -614,8 +709,10 @@ class MainActivity : Activity() {
                 recordElapsedBeforePause += System.currentTimeMillis() - recordStartedAt
                 recordStartedAt = 0L
             }
+            commitPartial()
             listeningWanted = false
             sessionActive = false
+            restoreRecognizerBeeps()
             try {
                 recognizer?.stopListening()
             } catch (e: Exception) {
@@ -638,6 +735,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopListening() {
+        restoreRecognizerBeeps()
         userStopped = true
         listeningWanted = false
         sessionActive = false
@@ -657,8 +755,11 @@ class MainActivity : Activity() {
      * ERROR_RECOGNIZER_BUSY because the old session was still alive,
      * so listening died. v2: long silence extras, a guarded single
      * pending restart, cancel-before-start, and destroy+recreate when
-     * the recognizer is busy/stuck. Final segments accumulate; the
-     * session never ends on silence.
+     * the recognizer is busy/stuck. v3: the Google service still ends
+     * sessions itself every ~10s and ignores the silence extras, so
+     * restarts are made seamless instead: beep streams muted, status
+     * and timer continuous, partial words committed with overlap
+     * dedupe, restart in ~150ms. Listening ends only on Done.
      */
     private fun startListening() {
         if (userStopped || paused || screen != SCREEN_RECORD) return
@@ -673,13 +774,31 @@ class MainActivity : Activity() {
             recognizer?.setRecognitionListener(recognitionListener)
         }
         listeningWanted = true
+        muteRecognizerBeeps()
+        sessionStartedAt = System.currentTimeMillis()
         if (recordStartedAt == 0L) recordStartedAt = System.currentTimeMillis()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-US")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            // 5 alternatives: best-match scoring picks the most HVAC-plausible
+            // one instead of blindly trusting the first guess.
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            // Online model is far more accurate than the offline one; the
+            // network-error path already falls back to Type instead.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // Android 13+: bias recognition toward HVAC vocabulary, the
+            // user's own My Rates items and known client names, so trade
+            // words ("capacitor", "refrigerant") beat sound-alike guesses.
+            if (Build.VERSION.SDK_INT >= 33) {
+                putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_BIASING_STRINGS,
+                    ArrayList(hvacBiasingStrings())
+                )
+                putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, true)
+            }
             // Do not cut the user off mid-job: tolerate long pauses
             // between sentences. The session only ends on Done.
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
@@ -697,6 +816,77 @@ class MainActivity : Activity() {
             sessionActive = false
             scheduleRestart(600, recreate = true)
         }
+    }
+
+    /** HVAC vocabulary the recognizer should prefer (API 33+ biasing). */
+    private fun hvacBiasingStrings(): List<String> {
+        val words = mutableListOf(
+            "HVAC", "service call", "diagnostic fee", "trip charge",
+            "capacitor", "condenser coil", "evaporator coil", "coil cleaning",
+            "refrigerant", "refrigerant recharge", "freon", "contactor",
+            "compressor", "blower motor", "condenser fan motor", "fan motor",
+            "igniter", "flame sensor", "thermostat", "furnace",
+            "air conditioner", "heat pump", "tune-up", "maintenance",
+            "filter replacement", "drain cleaning", "condensate pump",
+            "control board", "transformer", "hard start kit",
+            "surge protector", "float switch", "pressure switch",
+            "defrost board", "reversing valve", "expansion valve",
+            "duct cleaning", "disconnect", "breaker", "labor",
+            "not cooling", "not heating", "no heat", "freezing up",
+            "replaced", "cleaned", "checked", "dollars", "total before tax",
+            "due on completion", "customer is", "Mrs.", "Mr.", "Ms.", "Dr."
+        )
+        // The user's own price-book items and known clients, so custom
+        // items and repeat customer names are heard correctly too.
+        words.addAll(store.rates.keys)
+        words.addAll(store.clients())
+        return words.distinct()
+    }
+
+    private val hvacKeywords = listOf(
+        "service call", "diagnostic", "capacitor", "condenser", "evaporator",
+        "coil", "refrigerant", "freon", "contactor", "compressor", "blower",
+        "fan motor", "igniter", "ignitor", "flame sensor", "thermostat",
+        "furnace", "air conditioner", "heat pump", "tune-up", "tune up",
+        "filter", "drain", "condensate", "control board", "transformer",
+        "hard start", "surge", "float switch", "pressure switch", "defrost",
+        "reversing valve", "expansion valve", "duct", "disconnect",
+        "breaker", "labor", "cooling", "heating", "customer", "dollars"
+    )
+
+    private fun hvacKeywordHits(text: String): Int {
+        val lower = text.lowercase(Locale.US)
+        return hvacKeywords.count { lower.contains(it) }
+    }
+
+    /**
+     * Pick the most plausible of the recognizer's alternatives: recognizer
+     * confidence + HVAC keyword hits + money/number presence. The first
+     * guess often mishears trade words; a lower-ranked alternative with
+     * "capacitor ... 145 dollars" is almost always the right one.
+     */
+    private fun bestMatch(matches: List<String>?, confidences: FloatArray?): String {
+        if (matches.isNullOrEmpty()) return ""
+        var best = matches[0].trim()
+        var bestScore = Double.NEGATIVE_INFINITY
+        matches.forEachIndexed { index, raw ->
+            val candidate = raw.trim()
+            if (candidate.isEmpty()) return@forEachIndexed
+            var score = 0.0
+            val confidence = confidences?.getOrNull(index) ?: -1f
+            if (confidence >= 0f) score += confidence * 10.0
+            score += hvacKeywordHits(candidate) * 3.0
+            val lower = candidate.lowercase(Locale.US)
+            if (lower.contains("dollar") || lower.contains("$")) score += 2.0
+            if (candidate.any { it.isDigit() }) score += 1.0
+            // Tiny tie-break toward the recognizer's own ranking.
+            score -= index * 0.01
+            if (score > bestScore) {
+                bestScore = score
+                best = candidate
+            }
+        }
+        return best
     }
 
     /** One guarded restart at a time; never after Done/Pause/Cancel. */
@@ -725,12 +915,36 @@ class MainActivity : Activity() {
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             consecutiveErrors = 0
-            recordStatusView?.text = "Listening… speak now. Tap Done when finished."
+            val status = "Listening… speak now. Tap Done when finished."
+            if (recordStatusView?.text?.toString() != status) {
+                recordStatusView?.text = status
+            }
         }
 
         override fun onBeginningOfSpeech() {}
 
         override fun onRmsChanged(rmsdB: Float) {
+            // Quiet voice = worse recognition. After ~4s of very low level
+            // show one calm hint; clear it as soon as the voice is strong.
+            // Hysteresis + time gate keep it from flickering.
+            val now = System.currentTimeMillis()
+            if (rmsdB < -0.5f) {
+                if (lowRmsSince == 0L) lowRmsSince = now
+                if (!closeHintShown && now - lowRmsSince > 4000
+                    && !paused && !userStopped
+                ) {
+                    closeHintShown = true
+                    recordStatusView?.text =
+                        "Listening… speak a little closer to the phone for best results."
+                }
+            } else if (rmsdB > 2f) {
+                lowRmsSince = 0L
+                if (closeHintShown) {
+                    closeHintShown = false
+                    recordStatusView?.text =
+                        "Listening… speak now. Tap Done when finished."
+                }
+            }
             val level = ((rmsdB + 2f) / 12f).coerceIn(0.15f, 1f)
             waveBars.forEachIndexed { index, bar ->
                 val base = intArrayOf(22, 44, 64, 36, 58, 28, 48, 20, 40)[index]
@@ -746,22 +960,43 @@ class MainActivity : Activity() {
 
         override fun onError(error: Int) {
             sessionActive = false
+            commitPartial()
             if (userStopped || paused || !listeningWanted || screen != SCREEN_RECORD) return
             when (error) {
-                // Silence / no speech yet: keep listening, never end.
+                // Silence / session ended by the service: restart fast and
+                // seamlessly. Only repeated INSTANT failures (session dies
+                // in under 1.5s again and again) back off and eventually
+                // suggest typing; normal ~10s sessions never count.
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRestart(300)
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    val livedMs = System.currentTimeMillis() - sessionStartedAt
+                    if (livedMs < 1500) instantFailures += 1 else instantFailures = 0
+                    if (instantFailures >= 10) {
+                        listeningWanted = false
+                        userStopped = true
+                        restoreRecognizerBeeps()
+                        recordStatusView?.text =
+                            "The mic keeps stopping on this phone. " +
+                                    "Tap Pause and Resume to try again, or Type instead."
+                    } else {
+                        val backoff = if (instantFailures <= 2) 150L
+                        else minOf(2000L, 150L * (1L shl minOf(instantFailures, 4)))
+                        scheduleRestart(backoff)
+                    }
+                }
                 // Stuck recognizer: destroy and recreate it.
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                SpeechRecognizer.ERROR_CLIENT -> scheduleRestart(600, recreate = true)
+                SpeechRecognizer.ERROR_CLIENT -> scheduleRestart(300, recreate = true)
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     listeningWanted = false
                     userStopped = true
+                    restoreRecognizerBeeps()
                     recordStatusView?.text = "Mic permission is off. Tap Type instead."
                 }
                 SpeechRecognizer.ERROR_AUDIO -> {
                     listeningWanted = false
                     userStopped = true
+                    restoreRecognizerBeeps()
                     recordStatusView?.text =
                         "Mic problem on this phone. Tap Type instead."
                 }
@@ -772,6 +1007,7 @@ class MainActivity : Activity() {
                     if (consecutiveErrors >= 4) {
                         listeningWanted = false
                         userStopped = true
+                        restoreRecognizerBeeps()
                         recordStatusView?.text =
                             "Speech needs internet on this phone and it keeps failing. " +
                                     "Check connection, then tap Pause and Resume, or Type instead."
@@ -788,21 +1024,30 @@ class MainActivity : Activity() {
             sessionActive = false
             consecutiveErrors = 0
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val best = matches?.firstOrNull()?.trim().orEmpty()
+            val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+            val best = bestMatch(matches, confidences)
             if (best.isNotEmpty()) {
-                accumulatedText = (accumulatedText + " " + best).trim()
+                accumulatedText = mergeTexts(accumulatedText, best)
+            } else {
+                commitPartial()
             }
             partialText = ""
+            instantFailures = 0
             updateTranscriptView()
             // A finished sentence is NOT the end: keep listening until Done.
             if (!userStopped && !paused && listeningWanted) {
-                scheduleRestart(250)
+                scheduleRestart(120)
             }
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            partialText = matches?.firstOrNull()?.trim().orEmpty()
+            val first = matches?.firstOrNull()?.trim().orEmpty()
+            val best = bestMatch(matches, null)
+            // Live text stays stable on the first guess unless another
+            // alternative is clearly more HVAC (2+ extra trade words).
+            partialText =
+                if (hvacKeywordHits(best) >= hvacKeywordHits(first) + 2) best else first
             updateTranscriptView()
         }
 
