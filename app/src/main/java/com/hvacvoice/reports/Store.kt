@@ -30,7 +30,9 @@ data class Job(
     var documentsCreated: Boolean = false,
     var estimatePath: String = "",
     var invoicePath: String = "",
-    var reportPath: String = ""
+    var reportPath: String = "",
+    /** Sample job: never counts against free documents, never duplicated. */
+    var isSample: Boolean = false
 ) {
     fun subtotal(): Double = items.sumOf { it.price }
     fun taxAmount(): Double = subtotal() * taxRatePercent / 100.0
@@ -48,6 +50,7 @@ data class Job(
 
     companion object {
         const val STATUS_DRAFT = "DRAFT"
+        const val STATUS_READY = "READY"
         const val STATUS_SENT = "SENT"
         const val STATUS_PAID = "PAID"
     }
@@ -60,7 +63,11 @@ data class BusinessSettings(
     var address: String = "",
     var defaultTaxRatePercent: Double = 0.0,
     var paymentDetails: String = "Cash, check, Zelle or Venmo",
-    var paymentTerms: String = "Due on completion"
+    var paymentTerms: String = "Due on completion",
+    /** Content URI of the business logo image, "" when none chosen. */
+    var logoUri: String = "",
+    /** Dark mode choice. Default light. PDFs always stay light. */
+    var darkMode: Boolean = false
 )
 
 /**
@@ -74,6 +81,8 @@ class Store(context: Context) {
 
     var jobs: MutableList<Job> = mutableListOf()
     var rates: LinkedHashMap<String, Double> = defaultRates()
+    /** Names of rate items the user added themselves (deletable). */
+    var customRateNames: MutableSet<String> = mutableSetOf()
     var settings: BusinessSettings = BusinessSettings()
 
     /** Completed document sets created in [counterMonth] (yyyy-MM). */
@@ -127,7 +136,10 @@ class Store(context: Context) {
             put("defaultTaxRatePercent", settings.defaultTaxRatePercent)
             put("paymentDetails", settings.paymentDetails)
             put("paymentTerms", settings.paymentTerms)
+            put("logoUri", settings.logoUri)
+            put("darkMode", settings.darkMode)
         })
+        root.put("customRateNames", JSONArray(customRateNames.toList()))
         root.put("counterMonth", counterMonth)
         root.put("counterCount", counterCount)
         root.put("testUnlocked", testUnlocked)
@@ -161,8 +173,14 @@ class Store(context: Context) {
                     address = s.optString("address", ""),
                     defaultTaxRatePercent = s.optDouble("defaultTaxRatePercent", 0.0),
                     paymentDetails = s.optString("paymentDetails", settings.paymentDetails),
-                    paymentTerms = s.optString("paymentTerms", settings.paymentTerms)
+                    paymentTerms = s.optString("paymentTerms", settings.paymentTerms),
+                    logoUri = s.optString("logoUri", ""),
+                    darkMode = s.optBoolean("darkMode", false)
                 )
+            }
+            val customArray = root.optJSONArray("customRateNames") ?: JSONArray()
+            for (i in 0 until customArray.length()) {
+                customRateNames.add(customArray.optString(i))
             }
             counterMonth = root.optString("counterMonth", currentMonth())
             counterCount = root.optInt("counterCount", 0)
@@ -189,6 +207,7 @@ class Store(context: Context) {
         put("estimatePath", job.estimatePath)
         put("invoicePath", job.invoicePath)
         put("reportPath", job.reportPath)
+        put("isSample", job.isSample)
         put("items", JSONArray().apply {
             for (item in job.items) {
                 put(JSONObject().apply {
@@ -228,7 +247,8 @@ class Store(context: Context) {
             documentsCreated = obj.optBoolean("documentsCreated", false),
             estimatePath = obj.optString("estimatePath", ""),
             invoicePath = obj.optString("invoicePath", ""),
-            reportPath = obj.optString("reportPath", "")
+            reportPath = obj.optString("reportPath", ""),
+            isSample = obj.optBoolean("isSample", false)
         )
     }
 

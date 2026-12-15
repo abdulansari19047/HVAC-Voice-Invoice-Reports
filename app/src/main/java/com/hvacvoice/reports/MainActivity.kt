@@ -5,8 +5,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
@@ -15,11 +19,14 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,7 +35,7 @@ import java.io.File
 import java.util.Locale
 
 /**
- * HVAC Voice Invoice & Reports — v1 test build.
+ * HVAC Voice Invoice & Reports — v2 test build.
  * One voice note -> Estimate + Invoice + Service Report PDFs.
  * No account, no backend, everything stored on the phone.
  * UI is built in code (framework widgets only, zero dependencies) and
@@ -46,7 +53,11 @@ class MainActivity : Activity() {
     // Recording state
     private var recognizer: SpeechRecognizer? = null
     private var listeningWanted = false
+    private var userStopped = true
     private var paused = false
+    private var sessionActive = false
+    private var restartPending = false
+    private var consecutiveErrors = 0
     private var accumulatedText = ""
     private var partialText = ""
     private var recordStartedAt = 0L
@@ -65,12 +76,15 @@ class MainActivity : Activity() {
     private var notesInput: EditText? = null
     private var taxInput: EditText? = null
     private var totalsView: TextView? = null
+    private var stickyTotalsView: TextView? = null
+    private val previewBitmaps = mutableListOf<Bitmap>()
     private val itemNameInputs = mutableListOf<EditText>()
     private val itemPriceInputs = mutableListOf<EditText>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        applyPalette()
         showJobs()
     }
 
@@ -84,6 +98,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopListening()
+        recyclePreviewBitmaps()
         recognizer?.destroy()
         recognizer = null
         handler.removeCallbacksAndMessages(null)
@@ -97,6 +112,27 @@ class MainActivity : Activity() {
             showJobs()
         } else {
             super.onBackPressed()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_LOGO && resultCode == RESULT_OK) {
+            val uri = data?.data
+            if (uri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (e: Exception) {
+                    // Permission may already be held; the URI still works now.
+                }
+                store.settings.logoUri = uri.toString()
+                store.save()
+                toast("Logo saved. It will appear on your PDFs.")
+            }
+            showSettings()
         }
     }
 
@@ -130,9 +166,9 @@ class MainActivity : Activity() {
             textSize = 16f
             isAllCaps = false
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(if (primary) Color.WHITE else NAVY)
+            setTextColor(if (primary) Color.WHITE else if (isDark()) SKY else NAVY)
             background = if (primary) roundedBg(SKY, 14)
-            else roundedBg(Color.WHITE, 14, Color.rgb(186, 230, 253))
+            else roundedBg(CARD, 14, Color.rgb(186, 230, 253))
             minHeight = dp(56)
             setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(
@@ -150,7 +186,7 @@ class MainActivity : Activity() {
         textSize = 16f
         setTextColor(INK)
         setHintTextColor(MUTED)
-        background = roundedBg(Color.WHITE, 12, Color.rgb(203, 213, 225))
+        background = roundedBg(CARD, 12, BORDER)
         setPadding(dp(14), dp(12), dp(14), dp(12))
         if (multiLine) {
             minLines = 2
@@ -167,7 +203,7 @@ class MainActivity : Activity() {
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = roundedBg(Color.WHITE, 16, Color.rgb(226, 232, 240))
+        background = roundedBg(CARD, 16, BORDER)
         setPadding(dp(16), dp(14), dp(16), dp(14))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -189,6 +225,8 @@ class MainActivity : Activity() {
     /** Navy header + scrollable body + bottom nav, like the approved sample. */
     private fun scaffold(
         title: String, subtitle: String, selectedNav: String,
+        stickyBottom: View? = null,
+        themeToggle: Boolean = false,
         buildBody: (LinearLayout) -> Unit
     ) {
         val root = LinearLayout(this).apply {
@@ -202,7 +240,26 @@ class MainActivity : Activity() {
             )
             setPadding(dp(20), dp(20), dp(20), dp(18))
         }
-        header.addView(text(title, 24f, Color.WHITE, bold = true))
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(text(title, 24f, Color.WHITE, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (themeToggle) {
+            titleRow.addView(TextView(this).apply {
+                text = if (isDark()) "☀ Light" else "🌙 Dark"
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, Typeface.BOLD)
+                background = roundedBg(Color.rgb(7, 89, 133), 999,
+                    Color.rgb(56, 189, 248))
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { toggleDarkMode() }
+            })
+        }
+        header.addView(titleRow)
         if (subtitle.isNotEmpty()) {
             header.addView(text(subtitle, 14.5f, Color.rgb(205, 239, 253)).apply {
                 setPadding(0, dp(4), 0, 0)
@@ -212,41 +269,67 @@ class MainActivity : Activity() {
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
             setPadding(dp(18), dp(16), dp(18), dp(24))
         }
         buildBody(body)
         val scroll = ScrollView(this).apply {
+            setBackgroundColor(BG)
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
             addView(body)
         }
         root.addView(scroll)
+        if (stickyBottom != null) root.addView(stickyBottom)
         root.addView(bottomNav(selectedNav))
         setContentView(root)
     }
 
+    /**
+     * Polished bottom navigation: icon above a single-line label, the
+     * selected tab sits on a light-sky pill, subtle divider on top.
+     * Same on every screen; comfortable 64dp touch targets.
+     */
     private fun bottomNav(selected: String): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(CARD)
+            elevation = dp(8).toFloat()
+        }
+        wrapper.addView(View(this).apply {
+            setBackgroundColor(BORDER)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+            )
+        })
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(4), dp(8), dp(4), dp(10))
+            setBackgroundColor(CARD)
+            setPadding(dp(10), dp(8), dp(10), dp(10))
         }
         val items = listOf(
-            SCREEN_JOBS to "🧰 Jobs",
-            SCREEN_CLIENTS to "👥 Clients",
-            SCREEN_RATES to "💲 My Rates",
-            SCREEN_SETTINGS to "⚙ Settings"
+            Triple(SCREEN_JOBS, "🧰", "Jobs"),
+            Triple(SCREEN_CLIENTS, "👥", "Clients"),
+            Triple(SCREEN_RATES, "💲", "My Rates"),
+            Triple(SCREEN_SETTINGS, "⚙", "Settings")
         )
-        for ((key, label) in items) {
-            val item = TextView(this).apply {
-                text = label
-                textSize = 13.5f
+        for ((key, icon, label) in items) {
+            val isSelected = key == selected
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setTextColor(if (key == selected) SKY else MUTED)
-                if (key == selected) setTypeface(typeface, Typeface.BOLD)
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                minimumHeight = dp(56)
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                if (isSelected) {
+                    background = roundedBg(
+                        if (isDark()) Color.rgb(12, 74, 110)
+                        else Color.rgb(224, 242, 254), 999)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { leftMargin = dp(3); rightMargin = dp(3) }
                 setOnClickListener {
                     if (key != screen) {
                         stopListening()
@@ -260,9 +343,27 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            item.addView(TextView(this).apply {
+                text = icon
+                textSize = 20f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+            })
+            item.addView(TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                setTextColor(if (isSelected) (if (isDark()) Color.WHITE else NAVY) else MUTED)
+                if (isSelected) setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(3), 0, 0)
+            })
             nav.addView(item)
         }
-        return nav
+        wrapper.addView(nav)
+        return wrapper
     }
 
     private fun toast(message: String) {
@@ -277,7 +378,7 @@ class MainActivity : Activity() {
         scaffold(
             "HVAC Voice Invoice & Reports",
             "Speak the job. Send the paperwork.",
-            SCREEN_JOBS
+            SCREEN_JOBS, themeToggle = true
         ) { body ->
             body.gravity = Gravity.CENTER_HORIZONTAL
             val chipText = when {
@@ -312,8 +413,8 @@ class MainActivity : Activity() {
                 ).apply { setPadding(dp(8), dp(8), dp(8), 0) }
             )
             body.addView(button("⌨  Type instead", primary = false) { showTypeScreen("") })
-            body.addView(button("▶  Try sample job", primary = false) {
-                openConfirmFromTranscript(HvacParser.SAMPLE_TRANSCRIPT)
+            body.addView(button("▶  Try sample job (free, never counts)", primary = false) {
+                openSampleJob()
             })
 
             val jobs = store.jobs
@@ -354,13 +455,15 @@ class MainActivity : Activity() {
         })
         val (chipBg, chipFg) = when (job.status) {
             Job.STATUS_PAID -> Color.rgb(220, 252, 231) to Color.rgb(22, 101, 52)
-            Job.STATUS_SENT -> Color.rgb(224, 242, 254) to Color.rgb(3, 105, 161)
-            else -> Color.rgb(241, 245, 249) to MUTED
+            Job.STATUS_SENT, Job.STATUS_READY ->
+                Color.rgb(224, 242, 254) to Color.rgb(3, 105, 161)
+            else -> (if (isDark()) Color.rgb(30, 58, 88) else Color.rgb(241, 245, 249)) to MUTED
         }
         topRow.addView(chip(job.status.lowercase(Locale.US).replaceFirstChar { it.uppercase() }, chipBg, chipFg))
         card.addView(topRow)
         card.addView(text(
             "${PdfMaker.dateText(job.createdAt)}  •  ${PdfMaker.money(job.total())}" +
+                    (if (job.isSample) "  •  Sample" else "") +
                     if (job.documentsCreated) "  •  Estimate + Invoice + Report" else "  •  Draft, not counted",
             13.5f, MUTED
         ).apply { setPadding(0, dp(6), 0, 0) })
@@ -417,6 +520,9 @@ class MainActivity : Activity() {
         accumulatedText = ""
         partialText = ""
         paused = false
+        userStopped = false
+        consecutiveErrors = 0
+        recordStartedAt = 0L
         recordElapsedBeforePause = 0L
         waveBars.clear()
 
@@ -497,8 +603,10 @@ class MainActivity : Activity() {
     private fun togglePause() {
         if (paused) {
             paused = false
+            userStopped = false
             pauseButton?.text = "⏸  Pause"
             recordStatusView?.text = "Listening again…"
+            recordStartedAt = System.currentTimeMillis()
             startListening()
         } else {
             paused = true
@@ -507,7 +615,12 @@ class MainActivity : Activity() {
                 recordStartedAt = 0L
             }
             listeningWanted = false
-            recognizer?.stopListening()
+            sessionActive = false
+            try {
+                recognizer?.stopListening()
+            } catch (e: Exception) {
+                // Already stopped.
+            }
             pauseButton?.text = "▶  Resume"
             recordStatusView?.text = "Paused. Tap Resume to keep talking."
         }
@@ -525,7 +638,10 @@ class MainActivity : Activity() {
     }
 
     private fun stopListening() {
+        userStopped = true
         listeningWanted = false
+        sessionActive = false
+        restartPending = false
         try {
             recognizer?.cancel()
         } catch (e: Exception) {
@@ -533,8 +649,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Continuous listening until the user taps Done/Pause/Cancel.
+     *
+     * v1 bug: the recognizer session ended after 3-5 seconds (short
+     * silence timeout, no silence extras) and the restart then hit
+     * ERROR_RECOGNIZER_BUSY because the old session was still alive,
+     * so listening died. v2: long silence extras, a guarded single
+     * pending restart, cancel-before-start, and destroy+recreate when
+     * the recognizer is busy/stuck. Final segments accumulate; the
+     * session never ends on silence.
+     */
     private fun startListening() {
+        if (userStopped || paused || screen != SCREEN_RECORD) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            listeningWanted = false
             recordStatusView?.text =
                 "Speech recognition is not available on this phone. Tap Type instead."
             return
@@ -544,31 +673,59 @@ class MainActivity : Activity() {
             recognizer?.setRecognitionListener(recognitionListener)
         }
         listeningWanted = true
-        recordStartedAt = System.currentTimeMillis()
+        if (recordStartedAt == 0L) recordStartedAt = System.currentTimeMillis()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // Do not cut the user off mid-job: tolerate long pauses
+            // between sentences. The session only ends on Done.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60000L)
         }
         try {
+            // Cancel a half-dead previous session first, otherwise
+            // startListening fails with ERROR_RECOGNIZER_BUSY. Only when
+            // a session was active, so no spurious error kills the new one.
+            if (sessionActive) recognizer?.cancel()
+            sessionActive = true
             recognizer?.startListening(intent)
         } catch (e: Exception) {
-            recordStatusView?.text = "Mic could not start. Tap Type instead."
+            sessionActive = false
+            scheduleRestart(600, recreate = true)
         }
     }
 
-    private fun restartListeningSoon() {
+    /** One guarded restart at a time; never after Done/Pause/Cancel. */
+    private fun scheduleRestart(delayMs: Long, recreate: Boolean = false) {
+        if (userStopped || paused || !listeningWanted || screen != SCREEN_RECORD) return
+        if (restartPending) return
+        restartPending = true
         handler.postDelayed({
-            if (listeningWanted && !paused && screen == SCREEN_RECORD) {
-                startListening()
+            restartPending = false
+            if (userStopped || paused || !listeningWanted || screen != SCREEN_RECORD) {
+                return@postDelayed
             }
-        }, 350)
+            if (recreate) {
+                try {
+                    recognizer?.destroy()
+                } catch (e: Exception) {
+                    // Already destroyed.
+                }
+                recognizer = null
+                sessionActive = false
+            }
+            startListening()
+        }, delayMs)
     }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            recordStatusView?.text = "Listening… speak now."
+            consecutiveErrors = 0
+            recordStatusView?.text = "Listening… speak now. Tap Done when finished."
         }
 
         override fun onBeginningOfSpeech() {}
@@ -588,28 +745,48 @@ class MainActivity : Activity() {
         override fun onEndOfSpeech() {}
 
         override fun onError(error: Int) {
-            if (!listeningWanted || paused) return
+            sessionActive = false
+            if (userStopped || paused || !listeningWanted || screen != SCREEN_RECORD) return
             when (error) {
+                // Silence / no speech yet: keep listening, never end.
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> restartListeningSoon()
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRestart(300)
+                // Stuck recognizer: destroy and recreate it.
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                SpeechRecognizer.ERROR_CLIENT -> scheduleRestart(600, recreate = true)
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     listeningWanted = false
+                    userStopped = true
                     recordStatusView?.text = "Mic permission is off. Tap Type instead."
+                }
+                SpeechRecognizer.ERROR_AUDIO -> {
+                    listeningWanted = false
+                    userStopped = true
+                    recordStatusView?.text =
+                        "Mic problem on this phone. Tap Type instead."
                 }
                 SpeechRecognizer.ERROR_NETWORK,
                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
                 SpeechRecognizer.ERROR_SERVER -> {
-                    listeningWanted = false
-                    recordStatusView?.text =
-                        "Speech needs internet on this phone and it failed. " +
-                                "Check connection, or tap Type instead."
+                    consecutiveErrors += 1
+                    if (consecutiveErrors >= 4) {
+                        listeningWanted = false
+                        userStopped = true
+                        recordStatusView?.text =
+                            "Speech needs internet on this phone and it keeps failing. " +
+                                    "Check connection, then tap Pause and Resume, or Type instead."
+                    } else {
+                        recordStatusView?.text = "Connection hiccup — still listening…"
+                        scheduleRestart(900, recreate = true)
+                    }
                 }
-                else -> restartListeningSoon()
+                else -> scheduleRestart(500, recreate = true)
             }
         }
 
         override fun onResults(results: Bundle?) {
+            sessionActive = false
+            consecutiveErrors = 0
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val best = matches?.firstOrNull()?.trim().orEmpty()
             if (best.isNotEmpty()) {
@@ -617,8 +794,9 @@ class MainActivity : Activity() {
             }
             partialText = ""
             updateTranscriptView()
-            if (listeningWanted && !paused) {
-                restartListeningSoon()
+            // A finished sentence is NOT the end: keep listening until Done.
+            if (!userStopped && !paused && listeningWanted) {
+                scheduleRestart(250)
             }
         }
 
@@ -665,7 +843,36 @@ class MainActivity : Activity() {
 
     // --------------------------------------------------------------- Confirm
 
-    private fun openConfirmFromTranscript(transcript: String) {
+    /** Sample job: one reusable draft, never counts, never duplicates. */
+    private fun openSampleJob() {
+        val existing = store.jobs.firstOrNull { it.isSample }
+        if (existing != null) {
+            val parsed = HvacParser.parse(HvacParser.SAMPLE_TRANSCRIPT, store.rates)
+            spokenTotal = parsed.spokenTotal
+            existing.customer = parsed.customer
+            existing.problem = parsed.problem
+            existing.workSummary = parsed.workSummary
+            existing.reportNotes = parsed.reportNotes
+            existing.paymentTerms =
+                parsed.paymentTerms.ifBlank { store.settings.paymentTerms }
+            existing.transcript = HvacParser.SAMPLE_TRANSCRIPT
+            existing.items =
+                parsed.items.map { LineItem(it.name, it.price, it.fromRates) }.toMutableList()
+            existing.taxRatePercent = store.settings.defaultTaxRatePercent
+            existing.status = Job.STATUS_DRAFT
+            existing.documentsCreated = false
+            existing.estimatePath = ""
+            existing.invoicePath = ""
+            existing.reportPath = ""
+            store.save()
+            currentJob = existing
+            showConfirm(existing)
+            return
+        }
+        openConfirmFromTranscript(HvacParser.SAMPLE_TRANSCRIPT, isSample = true)
+    }
+
+    private fun openConfirmFromTranscript(transcript: String, isSample: Boolean = false) {
         val parsed = HvacParser.parse(transcript, store.rates)
         spokenTotal = parsed.spokenTotal
         val job = Job(
@@ -678,7 +885,8 @@ class MainActivity : Activity() {
             paymentTerms = parsed.paymentTerms.ifBlank { store.settings.paymentTerms },
             transcript = transcript,
             items = parsed.items.map { LineItem(it.name, it.price, it.fromRates) }.toMutableList(),
-            taxRatePercent = store.settings.defaultTaxRatePercent
+            taxRatePercent = store.settings.defaultTaxRatePercent,
+            isSample = isSample
         )
         if (job.items.isEmpty()) {
             job.items.add(LineItem("Service call", store.rates["Service call"] ?: 0.0, true))
@@ -696,7 +904,31 @@ class MainActivity : Activity() {
         currentJob = job
         itemNameInputs.clear()
         itemPriceInputs.clear()
-        scaffold("Check & confirm", "Nothing is sent until you approve this.", SCREEN_JOBS) { body ->
+        val stickyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(CARD)
+            elevation = dp(8).toFloat()
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+        }
+        stickyTotalsView = text("", 17f, INK, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        stickyBar.addView(stickyTotalsView)
+        stickyBar.addView(button("✓ Create PDFs") {
+            readConfirmFields(job)
+            store.save()
+            createDocuments(job)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            minHeight = dp(50)
+        })
+        scaffold(
+            "Check & confirm", "Nothing is sent until you approve this.",
+            SCREEN_JOBS, stickyBottom = stickyBar
+        ) { body ->
             if (spokenTotal >= 0 && kotlin.math.abs(spokenTotal - job.subtotal()) > 0.51) {
                 val warn = card().apply {
                     background = roundedBg(Color.rgb(255, 247, 237), 16, Color.rgb(254, 215, 170))
@@ -705,7 +937,7 @@ class MainActivity : Activity() {
                 warn.addView(text(
                     "You said total ${PdfMaker.money(spokenTotal)}, but the items add up to " +
                             "${PdfMaker.money(job.subtotal())} before tax. Fix any wrong price below.",
-                    14.5f, INK
+                    14.5f, Color.rgb(18, 35, 52)
                 ).apply { setPadding(0, dp(6), 0, 0) })
                 body.addView(warn)
             }
@@ -809,12 +1041,15 @@ class MainActivity : Activity() {
                 .apply { topMargin = 0 }
         }
         val priceInput = input("0.00", trimNumber(item.price), numeric = true, decimal = true).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(118), ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { topMargin = 0; leftMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = 0; leftMargin = dp(4) }
         }
         itemNameInputs.add(nameInput)
         itemPriceInputs.add(priceInput)
         row.addView(nameInput)
+        row.addView(text("$", 16f, MUTED, bold = true).apply {
+            setPadding(dp(10), dp(12), 0, 0)
+        })
         row.addView(priceInput)
         rowCard.addView(row)
         val under = LinearLayout(this).apply {
@@ -826,8 +1061,8 @@ class MainActivity : Activity() {
             under.addView(chip("Price from My Rates — tap to change",
                 Color.rgb(224, 242, 254), Color.rgb(3, 105, 161)))
         }
-        under.addView(text("   Remove", 14f, Color.rgb(185, 28, 28), bold = true).apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+        under.addView(text("Remove", 13f, DANGER, bold = true).apply {
+            setPadding(dp(12), dp(4), dp(8), dp(4))
             setOnClickListener {
                 readConfirmFields(job)
                 if (index in job.items.indices) job.items.removeAt(index)
@@ -859,6 +1094,7 @@ class MainActivity : Activity() {
         else ""
         totalsView?.text = "Subtotal:  ${PdfMaker.money(job.subtotal())}$taxLine\n" +
                 "Total${if (job.taxRatePercent > 0) "" else " before tax"}:  ${PdfMaker.money(job.total())}"
+        stickyTotalsView?.text = "Total  ${PdfMaker.money(job.total())}"
     }
 
     private fun createDocuments(job: Job) {
@@ -872,7 +1108,7 @@ class MainActivity : Activity() {
             showConfirm(job)
             return
         }
-        if (!job.documentsCreated && !store.canCreateDocuments()) {
+        if (!job.isSample && !job.documentsCreated && !store.canCreateDocuments()) {
             showPro(job)
             return
         }
@@ -883,8 +1119,9 @@ class MainActivity : Activity() {
             job.reportPath = report.absolutePath
             if (!job.documentsCreated) {
                 job.documentsCreated = true
-                store.countDocumentSet()
+                if (!job.isSample) store.countDocumentSet()
             }
+            if (job.status == Job.STATUS_DRAFT) job.status = Job.STATUS_READY
             store.save()
             showDocuments(job)
         } catch (e: Exception) {
@@ -897,11 +1134,36 @@ class MainActivity : Activity() {
     private fun showDocuments(job: Job) {
         screen = SCREEN_DOCUMENTS
         currentJob = job
+        val stickyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(CARD)
+            elevation = dp(8).toFloat()
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        stickyBar.addView(button("📩 Send invoice") {
+            sharePdf(File(job.invoicePath), "Invoice for ${job.customer}", job)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
+                .apply { topMargin = 0; rightMargin = dp(6) }
+            minHeight = dp(52)
+        })
+        if (job.status != Job.STATUS_PAID) {
+            stickyBar.addView(button("✓ Mark paid", primary = false) {
+                job.status = Job.STATUS_PAID
+                store.save()
+                toast("Marked as paid.")
+                showDocuments(job)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { topMargin = 0; leftMargin = dp(6) }
+                minHeight = dp(52)
+            })
+        }
         scaffold(
             "Ready to send",
             "${job.customer}  •  ${PdfMaker.money(job.total())}  •  " +
                     job.paymentTerms.ifBlank { store.settings.paymentTerms },
-            SCREEN_JOBS
+            SCREEN_JOBS, stickyBottom = stickyBar
         ) { body ->
             body.addView(chip(
                 "Status: ${job.status.lowercase(Locale.US).replaceFirstChar { it.uppercase() }}",
@@ -914,17 +1176,7 @@ class MainActivity : Activity() {
             body.addView(documentCard("🔧", "Service Report PDF",
                 "What was found, fixed and checked", job.reportPath, job))
 
-            body.addView(button("📩  Send invoice by text / email / WhatsApp") {
-                sharePdf(File(job.invoicePath), "Invoice for ${job.customer}", job)
-            })
-            if (job.status != Job.STATUS_PAID) {
-                body.addView(button("✓  Mark as paid") {
-                    job.status = Job.STATUS_PAID
-                    store.save()
-                    toast("Marked as paid.")
-                    showDocuments(job)
-                })
-            } else {
+            if (job.status == Job.STATUS_PAID) {
                 body.addView(button("Mark as sent (not paid yet)", primary = false) {
                     job.status = Job.STATUS_SENT
                     store.save()
@@ -961,7 +1213,9 @@ class MainActivity : Activity() {
         row.addView(labels)
         card.addView(row)
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(button("Preview", primary = false) { previewPdf(File(path)) }.apply {
+        actions.addView(button("Preview", primary = false) {
+            showPdfPreview(File(path), title, job)
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { topMargin = dp(12); rightMargin = dp(6) }
         })
@@ -975,20 +1229,140 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun previewPdf(file: File) {
+    private fun recyclePreviewBitmaps() {
+        previewBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        previewBitmaps.clear()
+    }
+
+    /**
+     * In-app PDF preview with PdfRenderer: pages rendered to images,
+     * scroll to read, Zoom buttons to enlarge. No system app chooser.
+     */
+    private fun showPdfPreview(file: File, title: String, job: Job) {
         if (!file.exists()) {
             toast("PDF file is missing. Edit the job and create documents again.")
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(PdfProvider.uriFor(file), "application/pdf")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        screen = SCREEN_PREVIEW
+        recyclePreviewBitmaps()
+        val pages = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(51, 65, 85))
+            setPadding(dp(12), dp(12), dp(12), dp(16))
         }
+        var renderError: String? = null
         try {
-            startActivity(intent)
+            val descriptor = ParcelFileDescriptor.open(
+                file, ParcelFileDescriptor.MODE_READ_ONLY
+            )
+            val renderer = PdfRenderer(descriptor)
+            for (index in 0 until renderer.pageCount) {
+                val page = renderer.openPage(index)
+                val scale = 2
+                val bitmap = Bitmap.createBitmap(
+                    page.width * scale, page.height * scale, Bitmap.Config.ARGB_8888
+                )
+                bitmap.eraseColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+                previewBitmaps.add(bitmap)
+                pages.addView(ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    adjustViewBounds = true
+                    setBackgroundColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(12) }
+                })
+            }
+            renderer.close()
+            descriptor.close()
         } catch (e: Exception) {
-            toast("No PDF viewer found on this phone. Use Share instead.")
+            renderError = e.message
         }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, intArrayOf(NAVY, Color.rgb(7, 89, 133))
+            )
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        header.addView(text("← Back", 16f, Color.WHITE, bold = true).apply {
+            setPadding(dp(8), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                recyclePreviewBitmaps()
+                showDocuments(job)
+            }
+        })
+        header.addView(text(title, 19f, Color.WHITE, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        var zoom = 1f
+        val zoomLabel = text("100%", 14f, Color.WHITE, bold = true)
+        header.addView(text("−", 22f, Color.WHITE, bold = true).apply {
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setOnClickListener {
+                zoom = maxOf(1f, zoom - 0.5f)
+                pages.scaleX = zoom
+                pages.scaleY = zoom
+                pages.pivotX = 0f
+                pages.pivotY = 0f
+                zoomLabel.text = "${(zoom * 100).toInt()}%"
+            }
+        })
+        header.addView(zoomLabel)
+        header.addView(text("+", 22f, Color.WHITE, bold = true).apply {
+            setPadding(dp(12), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                zoom = minOf(3f, zoom + 0.5f)
+                pages.scaleX = zoom
+                pages.scaleY = zoom
+                pages.pivotX = 0f
+                pages.pivotY = 0f
+                zoomLabel.text = "${(zoom * 100).toInt()}%"
+            }
+        })
+        root.addView(header)
+        if (renderError != null) {
+            pages.addView(text(
+                "Preview could not open ($renderError). Use Share instead.",
+                15f, Color.WHITE
+            ))
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(51, 65, 85))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(pages)
+        }
+        // Pinch to zoom the rendered pages.
+        val pinch = ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    zoom = (zoom * detector.scaleFactor).coerceIn(1f, 3f)
+                    pages.scaleX = zoom
+                    pages.scaleY = zoom
+                    pages.pivotX = 0f
+                    pages.pivotY = 0f
+                    zoomLabel.text = "${(zoom * 100).toInt()}%"
+                    return true
+                }
+            })
+        scroll.setOnTouchListener { _, event ->
+            pinch.onTouchEvent(event)
+            false
+        }
+        root.addView(scroll)
+        root.addView(bottomNav(SCREEN_JOBS))
+        setContentView(root)
     }
 
     private fun sharePdf(file: File, subject: String, job: Job) {
@@ -1010,7 +1384,7 @@ class MainActivity : Activity() {
         }
         try {
             startActivity(Intent.createChooser(intent, "Send PDF"))
-            if (job.status == Job.STATUS_DRAFT) {
+            if (job.status == Job.STATUS_DRAFT || job.status == Job.STATUS_READY) {
                 job.status = Job.STATUS_SENT
                 store.save()
             }
@@ -1023,14 +1397,22 @@ class MainActivity : Activity() {
 
     private fun showClients() {
         screen = SCREEN_CLIENTS
-        scaffold("Clients", "Saved automatically from your jobs.", SCREEN_CLIENTS) { body ->
+        scaffold("Clients", "Saved automatically from your jobs.", SCREEN_CLIENTS, themeToggle = true) { body ->
             val clients = store.clients()
             if (clients.isEmpty()) {
-                body.addView(text(
+                val empty = card()
+                empty.addView(text("👥", 40f, gravity = Gravity.CENTER))
+                empty.addView(text(
                     "No clients yet. Speak a job with the customer name and " +
-                            "the client is saved automatically.",
-                    15.5f, MUTED
-                ).apply { setPadding(0, dp(12), 0, 0) })
+                            "the client is saved automatically — no account, " +
+                            "no typing contacts.",
+                    15.5f, MUTED, gravity = Gravity.CENTER
+                ).apply { setPadding(dp(6), dp(10), dp(6), 0) })
+                body.addView(empty)
+                body.addView(button("🎙  Record your first job") { startRecordingFlow() })
+                body.addView(button("▶  Try sample job (free)", primary = false) {
+                    openSampleJob()
+                })
             }
             for (client in clients) {
                 val clientJobs = store.jobs.filter { it.customer.equals(client, true) }
@@ -1039,7 +1421,7 @@ class MainActivity : Activity() {
                 val card = card()
                 card.addView(text(client, 17f, INK, bold = true))
                 card.addView(text(
-                    "${clientJobs.size} job(s)" +
+                    "${clientJobs.size} ${if (clientJobs.size == 1) "job" else "jobs"}" +
                             if (paidTotal > 0) "  •  ${PdfMaker.money(paidTotal)} paid" else "",
                     13.5f, MUTED
                 ).apply { setPadding(0, dp(6), 0, 0) })
@@ -1056,14 +1438,39 @@ class MainActivity : Activity() {
 
     private fun showRates() {
         screen = SCREEN_RATES
-        scaffold("My Rates", "Your HVAC price book, saved on this phone.", SCREEN_RATES) { body ->
+        val rateInputs = LinkedHashMap<String, EditText>()
+        fun collectRates() {
+            for ((name, priceInput) in rateInputs) {
+                store.rates[name] = priceInput.text.toString().toDoubleOrNull() ?: 0.0
+            }
+        }
+        val stickyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(CARD)
+            elevation = dp(8).toFloat()
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+        }
+        stickyBar.addView(button("✓  Save my rates") {
+            collectRates()
+            store.save()
+            toast("Rates saved.")
+            showJobs()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 0 }
+            minHeight = dp(52)
+        })
+        scaffold(
+            "My Rates", "Your HVAC price book, saved on this phone.",
+            SCREEN_RATES, stickyBottom = stickyBar, themeToggle = true
+        ) { body ->
             body.addView(text(
                 "When you speak an item without a price, the app fills it from " +
                         "here and marks it “from My Rates” so you can change it " +
                         "before sending.",
                 14.5f, MUTED
             ))
-            val rateInputs = LinkedHashMap<String, EditText>()
             for ((name, price) in store.rates) {
                 val card = card()
                 val row = LinearLayout(this).apply {
@@ -1073,23 +1480,70 @@ class MainActivity : Activity() {
                 row.addView(text(name, 15.5f, INK, bold = true).apply {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                row.addView(text("$", 16f, MUTED, bold = true).apply {
+                    setPadding(dp(8), 0, 0, 0)
+                })
                 val priceInput = input("0.00", trimNumber(price), numeric = true, decimal = true).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(118), ViewGroup.LayoutParams.WRAP_CONTENT)
-                        .apply { topMargin = 0; leftMargin = dp(10) }
+                    layoutParams = LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = 0; leftMargin = dp(4) }
                 }
                 rateInputs[name] = priceInput
                 row.addView(priceInput)
                 card.addView(row)
+                if (name in store.customRateNames) {
+                    card.addView(text("Remove my item", 13f,
+                        DANGER, bold = true).apply {
+                        setPadding(0, dp(8), dp(8), dp(2))
+                        setOnClickListener {
+                            collectRates()
+                            store.rates.remove(name)
+                            store.customRateNames.remove(name)
+                            store.save()
+                            toast("Removed $name.")
+                            showRates()
+                        }
+                    })
+                }
                 body.addView(card)
             }
-            body.addView(button("✓  Save my rates") {
-                for ((name, priceInput) in rateInputs) {
-                    store.rates[name] = priceInput.text.toString().toDoubleOrNull() ?: 0.0
-                }
-                store.save()
-                toast("Rates saved.")
-                showJobs()
+
+            // Add your own rate item
+            val addCard = card()
+            addCard.addView(text("Add your own item", 16f, INK, bold = true))
+            addCard.addView(text(
+                "Example: UV light installation, Duct sealing, Smart thermostat setup.",
+                13.5f, MUTED
+            ).apply { setPadding(0, dp(4), 0, 0) })
+            val newNameInput = input("Item name", "")
+            addCard.addView(newNameInput)
+            val newPriceRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            newPriceRow.addView(text("$", 16f, MUTED, bold = true).apply {
+                setPadding(0, dp(16), 0, 0)
             })
+            val newPriceInput = input("0.00", "", numeric = true, decimal = true).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(130), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { leftMargin = dp(4) }
+            }
+            newPriceRow.addView(newPriceInput)
+            addCard.addView(newPriceRow)
+            addCard.addView(button("＋  Add item to My Rates", primary = false) {
+                val name = newNameInput.text.toString().trim()
+                val price = newPriceInput.text.toString().toDoubleOrNull()
+                if (name.isBlank() || price == null) {
+                    toast("Write the item name and its price first.")
+                    return@button
+                }
+                collectRates()
+                store.rates[name] = price
+                store.customRateNames.add(name)
+                store.save()
+                toast("Added $name.")
+                showRates()
+            })
+            body.addView(addCard)
         }
     }
 
@@ -1098,7 +1552,36 @@ class MainActivity : Activity() {
     private fun showSettings() {
         screen = SCREEN_SETTINGS
         val settings = store.settings
-        scaffold("Settings", "Business details shown on your PDFs.", SCREEN_SETTINGS) { body ->
+        scaffold("Settings", "Business details shown on your PDFs.", SCREEN_SETTINGS, themeToggle = true) { body ->
+            body.addView(text("Appearance", 15f, MUTED, bold = true))
+            val themeRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            themeRow.addView(button(
+                if (isDark()) "☀  Light mode" else "☀  Light mode ✓",
+                primary = !isDark()
+            ) {
+                if (isDark()) toggleDarkMode()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { topMargin = dp(8); rightMargin = dp(6) }
+                minHeight = dp(52)
+            })
+            themeRow.addView(button(
+                if (isDark()) "🌙  Dark mode ✓" else "🌙  Dark mode",
+                primary = isDark()
+            ) {
+                if (!isDark()) toggleDarkMode()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { topMargin = dp(8); leftMargin = dp(6) }
+                minHeight = dp(52)
+            })
+            body.addView(themeRow)
+            body.addView(text(
+                "PDFs always stay light, like paper, for your customers.",
+                13f, MUTED
+            ).apply { setPadding(0, dp(8), 0, 0) })
             fun labelled(label: String, field: EditText) {
                 body.addView(text(label, 15f, MUTED, bold = true).apply {
                     setPadding(0, dp(16), 0, 0)
@@ -1121,6 +1604,67 @@ class MainActivity : Activity() {
             labelled("Default tax rate % (0 = no tax)", taxInput)
             labelled("Payment details (shown on invoice)", paymentInput)
             labelled("Payment terms", termsInput)
+
+            body.addView(text("Business logo", 15f, MUTED, bold = true).apply {
+                setPadding(0, dp(20), 0, 0)
+            })
+            body.addView(text(
+                "Shown here and at the top of your Estimate, Invoice and " +
+                        "Service Report PDFs.",
+                13.5f, MUTED
+            ))
+            if (settings.logoUri.isNotBlank()) {
+                body.addView(ImageView(this).apply {
+                    try {
+                        setImageURI(Uri.parse(settings.logoUri))
+                    } catch (e: Exception) {
+                        // Unreadable logo: keep the placeholder area empty.
+                    }
+                    adjustViewBounds = true
+                    maxHeight = dp(110)
+                    background = roundedBg(Color.WHITE, 12, BORDER)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                })
+            }
+            body.addView(button(
+                if (settings.logoUri.isBlank()) "🖼  Choose logo image"
+                else "🖼  Change logo image", primary = false
+            ) {
+                // Keep any typed settings before leaving for the picker.
+                settings.businessName = businessInput.text.toString().trim()
+                    .ifBlank { "Your HVAC Company" }
+                settings.phone = phoneInput.text.toString().trim()
+                settings.email = emailInput.text.toString().trim()
+                settings.address = addressInput.text.toString().trim()
+                settings.defaultTaxRatePercent =
+                    taxInput.text.toString().toDoubleOrNull() ?: 0.0
+                settings.paymentDetails = paymentInput.text.toString().trim()
+                settings.paymentTerms = termsInput.text.toString().trim()
+                    .ifBlank { "Due on completion" }
+                store.save()
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                }
+                try {
+                    startActivityForResult(intent, REQ_LOGO)
+                } catch (e: Exception) {
+                    toast("No image picker found on this phone.")
+                }
+            })
+            if (settings.logoUri.isNotBlank()) {
+                body.addView(button("Remove logo", primary = false) {
+                    settings.logoUri = ""
+                    store.save()
+                    toast("Logo removed.")
+                    showSettings()
+                })
+            }
 
             body.addView(button("✓  Save settings") {
                 settings.businessName = businessInput.text.toString().trim()
@@ -1153,7 +1697,7 @@ class MainActivity : Activity() {
             ).apply { setPadding(0, dp(6), 0, 0) })
             body.addView(planCard)
             body.addView(text(
-                "HVAC Voice Invoice & Reports v1.0 (test build). " +
+                "HVAC Voice Invoice & Reports v1.1 (test build). " +
                         "Everything is stored on this phone. No account.",
                 13f, MUTED
             ).apply { setPadding(0, dp(18), 0, 0) })
@@ -1214,6 +1758,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_MIC = 1001
+        private const val REQ_LOGO = 1002
         private const val SCREEN_JOBS = "jobs"
         private const val SCREEN_CLIENTS = "clients"
         private const val SCREEN_RATES = "rates"
@@ -1223,11 +1768,54 @@ class MainActivity : Activity() {
         private const val SCREEN_CONFIRM = "confirm"
         private const val SCREEN_DOCUMENTS = "documents"
         private const val SCREEN_PRO = "pro"
+        private const val SCREEN_PREVIEW = "preview"
 
-        private val NAVY = Color.rgb(11, 42, 68)
-        private val SKY = Color.rgb(2, 132, 199)
-        private val INK = Color.rgb(18, 35, 52)
-        private val MUTED = Color.rgb(100, 116, 139)
-        private val BG = Color.rgb(247, 250, 252)
+    }
+
+    // Palette (light default; applyPalette switches for dark mode).
+    private var NAVY = Color.rgb(11, 42, 68)
+    private var SKY = Color.rgb(2, 132, 199)
+    private var INK = Color.rgb(18, 35, 52)
+    private var MUTED = Color.rgb(100, 116, 139)
+    private var BG = Color.rgb(247, 250, 252)
+    private var CARD = Color.WHITE
+    private var BORDER = Color.rgb(226, 232, 240)
+    private var DANGER = DANGER
+
+    private fun isDark(): Boolean = store.settings.darkMode
+
+    /** Deep navy dark palette; PDFs stay light (customer documents). */
+    private fun applyPalette() {
+        if (isDark()) {
+            NAVY = Color.rgb(11, 42, 68)
+            SKY = Color.rgb(56, 189, 248)
+            INK = Color.rgb(241, 248, 255)
+            MUTED = Color.rgb(168, 196, 220)
+            BG = Color.rgb(7, 24, 39)
+            CARD = Color.rgb(17, 45, 72)
+            BORDER = Color.rgb(38, 77, 110)
+            DANGER = Color.rgb(248, 113, 113)
+        } else {
+            NAVY = Color.rgb(11, 42, 68)
+            SKY = Color.rgb(2, 132, 199)
+            INK = Color.rgb(18, 35, 52)
+            MUTED = Color.rgb(100, 116, 139)
+            BG = Color.rgb(247, 250, 252)
+            CARD = Color.WHITE
+            BORDER = Color.rgb(226, 232, 240)
+            DANGER = DANGER
+        }
+    }
+
+    private fun toggleDarkMode() {
+        store.settings.darkMode = !store.settings.darkMode
+        store.save()
+        applyPalette()
+        when (screen) {
+            SCREEN_CLIENTS -> showClients()
+            SCREEN_RATES -> showRates()
+            SCREEN_SETTINGS -> showSettings()
+            else -> showJobs()
+        }
     }
 }

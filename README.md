@@ -1,17 +1,22 @@
-# HVAC Voice Invoice & Reports (v1 test build)
+# HVAC Voice Invoice & Reports (v2 test build)
 
 Speak one job note → get an **Estimate**, an **Invoice** and a **Service
 Report** PDF. Built only for US HVAC technicians. No account, no backend,
 everything stored on the phone.
 
 - applicationId: `com.hvacvoice.reports`
-- versionCode 1, versionName 1.0
+- versionCode 2, versionName 1.1
 - Kotlin native, framework widgets only, zero third-party dependencies
 - Speech: Android `SpeechRecognizer` (en-US) with type-instead fallback and
   a built-in sample job for testing without speaking
 - Parser: on-device HVAC vocabulary rules (`HvacParser.java`, unit-tested)
 - PDFs: generated on-device (`PdfDocument`), shared via the Android
   share sheet (text / email / WhatsApp)
+- v2: continuous voice listening until Done (no 3-5s cutoff), in-app PDF
+  preview, distinct Estimate PDF, sample job never counts/duplicates,
+  Ready status, sticky totals/save/send bars, add-your-own rates, business
+  logo on PDFs, splash screen, polished bottom navigation, Light/Dark mode
+  (PDFs stay light).
 - Free tier: 5 completed document sets per month; empty/deleted drafts
   never count. Pro screen shows $19.99/month or $149/year; this test
   build has a clearly labelled test unlock (Play Billing comes later).
