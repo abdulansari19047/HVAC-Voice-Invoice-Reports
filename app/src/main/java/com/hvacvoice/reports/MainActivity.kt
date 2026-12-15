@@ -1773,14 +1773,14 @@ class MainActivity : Activity() {
     }
 
     // Palette (light default; applyPalette switches for dark mode).
-    private var NAVY = Color.rgb(11, 42, 68)
-    private var SKY = Color.rgb(2, 132, 199)
-    private var INK = Color.rgb(18, 35, 52)
-    private var MUTED = Color.rgb(100, 116, 139)
-    private var BG = Color.rgb(247, 250, 252)
-    private var CARD = Color.WHITE
-    private var BORDER = Color.rgb(226, 232, 240)
-    private var DANGER = DANGER
+    private var NAVY: Int = Color.rgb(11, 42, 68)
+    private var SKY: Int = Color.rgb(2, 132, 199)
+    private var INK: Int = Color.rgb(18, 35, 52)
+    private var MUTED: Int = Color.rgb(100, 116, 139)
+    private var BG: Int = Color.rgb(247, 250, 252)
+    private var CARD: Int = Color.WHITE
+    private var BORDER: Int = Color.rgb(226, 232, 240)
+    private var DANGER: Int = Color.rgb(220, 38, 38)
 
     private fun isDark(): Boolean = store.settings.darkMode
 
@@ -1803,7 +1803,7 @@ class MainActivity : Activity() {
             BG = Color.rgb(247, 250, 252)
             CARD = Color.WHITE
             BORDER = Color.rgb(226, 232, 240)
-            DANGER = DANGER
+            DANGER = Color.rgb(220, 38, 38)
         }
     }
 
